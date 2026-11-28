@@ -13,6 +13,9 @@ pub const DEFAULT_VISION_ACTOR_MODEL: &str = "deepseek-v4.1-flash:cloud";
 pub const DEFAULT_CODING_ACTOR_MODEL: &str = "qwen3-vl:235b-cloud";
 pub const DEFAULT_WRITING_ACTOR_MODEL: &str = "kimi-k3.1-pro:cloud";
 pub const DEFAULT_RECOVERY_MODEL: &str = "qwen3-vl:235b-cloud";
+pub const DEFAULT_DECISION_MODEL: &str = "clef:cloud";
+pub const DEFAULT_GENERATOR_MODEL: &str = DEFAULT_WRITING_ACTOR_MODEL;
+pub const DEFAULT_GOAL_THRESHOLD_PCT: u8 = 90;
 pub const VISION_MODEL: &str = DEFAULT_VISION_ACTOR_MODEL;
 pub const MAX_STEPS: u32 = 100;
 pub const STEP_DELAY_MS: u64 = 250;
@@ -44,6 +47,18 @@ fn default_writing_actor_model() -> String {
 
 fn default_recovery_model() -> String {
     DEFAULT_RECOVERY_MODEL.to_string()
+}
+
+fn default_decision_model() -> String {
+    DEFAULT_DECISION_MODEL.to_string()
+}
+
+fn default_generator_model() -> String {
+    DEFAULT_GENERATOR_MODEL.to_string()
+}
+
+fn default_goal_threshold_pct() -> u8 {
+    DEFAULT_GOAL_THRESHOLD_PCT
 }
 
 fn default_true() -> bool {
@@ -112,9 +127,30 @@ pub fn sanitize_model_name(raw: &str, fallback: &str) -> String {
     }
 }
 
+/// Which model answers the judge's decisions (task routing, step and goal checks).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JudgeBackend {
+    /// Ollama decision model (Clef) via /v1/systemone, falling back to the chat judge.
+    #[default]
+    Clef,
+    /// Generative chat model only.
+    Chat,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelRoutingConfig {
+    #[serde(default)]
+    pub judge_backend: JudgeBackend,
+    #[serde(default = "default_decision_model")]
+    pub decision_model: String,
+    #[serde(default = "default_generator_model")]
+    pub generator_model: String,
+    /// Minimum Clef probability (percent) before the goal counts as achieved.
+    #[serde(default = "default_goal_threshold_pct")]
+    pub goal_threshold_pct: u8,
+    /// Chat judge model, used when the backend is Chat or Clef is unavailable.
     #[serde(default = "default_judge_model")]
     pub judge_model: String,
     #[serde(default = "default_planner_model")]
@@ -136,6 +172,10 @@ pub struct ModelRoutingConfig {
 impl Default for ModelRoutingConfig {
     fn default() -> Self {
         Self {
+            judge_backend: JudgeBackend::default(),
+            decision_model: default_decision_model(),
+            generator_model: default_generator_model(),
+            goal_threshold_pct: DEFAULT_GOAL_THRESHOLD_PCT,
             judge_model: default_judge_model(),
             planner_model: default_planner_model(),
             vision_actor_model: default_vision_actor_model(),
@@ -159,6 +199,9 @@ impl ModelRoutingConfig {
         self.writing_actor_model =
             sanitize_model_name(&self.writing_actor_model, DEFAULT_WRITING_ACTOR_MODEL);
         self.recovery_model = sanitize_model_name(&self.recovery_model, DEFAULT_RECOVERY_MODEL);
+        self.decision_model = sanitize_model_name(&self.decision_model, DEFAULT_DECISION_MODEL);
+        self.generator_model = sanitize_model_name(&self.generator_model, DEFAULT_GENERATOR_MODEL);
+        self.goal_threshold_pct = self.goal_threshold_pct.clamp(50, 99);
         self
     }
 }
@@ -693,6 +736,48 @@ pub fn validate_goal_input(goal: &str) -> Result<String, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_config_gets_decision_defaults() {
+        let cfg: ModelRoutingConfig =
+            serde_json::from_str(r#"{"judgeModel":"gemma4:31b-cloud"}"#).unwrap();
+        assert_eq!(cfg.judge_backend, JudgeBackend::Clef);
+        assert_eq!(cfg.decision_model, "clef:cloud");
+        assert_eq!(cfg.generator_model, DEFAULT_WRITING_ACTOR_MODEL);
+        assert_eq!(cfg.goal_threshold_pct, 90);
+    }
+
+    #[test]
+    fn judge_backend_serializes_lowercase() {
+        let json = serde_json::to_value(ModelRoutingConfig::default()).unwrap();
+        assert_eq!(json["judgeBackend"], "clef");
+        assert_eq!(json["goalThresholdPct"], 90);
+        let chat: ModelRoutingConfig =
+            serde_json::from_str(r#"{"judgeBackend":"chat"}"#).unwrap();
+        assert_eq!(chat.judge_backend, JudgeBackend::Chat);
+    }
+
+    #[test]
+    fn sanitized_clamps_threshold_and_models() {
+        let high = ModelRoutingConfig {
+            goal_threshold_pct: 100,
+            ..ModelRoutingConfig::default()
+        };
+        assert_eq!(high.sanitized().goal_threshold_pct, 99);
+        let low = ModelRoutingConfig {
+            goal_threshold_pct: 10,
+            ..ModelRoutingConfig::default()
+        };
+        assert_eq!(low.sanitized().goal_threshold_pct, 50);
+        let blank = ModelRoutingConfig {
+            decision_model: "  ".into(),
+            generator_model: "\n".into(),
+            ..ModelRoutingConfig::default()
+        };
+        let s = blank.sanitized();
+        assert_eq!(s.decision_model, DEFAULT_DECISION_MODEL);
+        assert_eq!(s.generator_model, DEFAULT_GENERATOR_MODEL);
+    }
 
     #[test]
     fn validates_goal_and_config_bounds() {

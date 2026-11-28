@@ -208,9 +208,46 @@ export function SettingsForm({
             Reset Defaults
           </button>
         </div>
+        <Switch
+          id="toggle-decision-judge"
+          checked={models.judgeBackend === "clef"}
+          onChange={(checked) =>
+            updateModelField("judgeBackend", checked ? "clef" : "chat")
+          }
+          label="Decision Model Judge"
+          description="Clef routes tasks and checks steps without writing text; falls back to the chat judge."
+        />
+        <Input
+          id="model-decision"
+          label="Decision Model (Clef)"
+          type="text"
+          list="ollama-available-models"
+          value={models.decisionModel}
+          disabled={models.judgeBackend !== "clef"}
+          onChange={(e) => updateModelField("decisionModel", e.target.value)}
+        />
+        <Input
+          id="goal-threshold"
+          label="Goal Confidence Threshold (%)"
+          type="number"
+          min={50}
+          max={99}
+          step={1}
+          value={models.goalThresholdPct}
+          disabled={models.judgeBackend !== "clef"}
+          onChange={(e) => {
+            const next = Number.parseInt(e.target.value, 10);
+            if (Number.isFinite(next)) {
+              updateModelField(
+                "goalThresholdPct",
+                Math.min(99, Math.max(50, next))
+              );
+            }
+          }}
+        />
         <Input
           id="model-judge"
-          label="Judge & Classifier Model"
+          label="Chat Judge Model (fallback)"
           type="text"
           list="ollama-available-models"
           value={models.judgeModel}
@@ -261,6 +298,14 @@ export function SettingsForm({
           list="ollama-available-models"
           value={models.recoveryModel}
           onChange={(e) => updateModelField("recoveryModel", e.target.value)}
+        />
+        <Input
+          id="model-generator"
+          label="Generator Model (replies & explanations)"
+          type="text"
+          list="ollama-available-models"
+          value={models.generatorModel}
+          onChange={(e) => updateModelField("generatorModel", e.target.value)}
         />
       </Card>
 

@@ -112,7 +112,14 @@ export const EngineSnapshotSchema = z.object({
 });
 export type EngineSnapshot = z.infer<typeof EngineSnapshotSchema>;
 
+export const JudgeBackendSchema = z.enum(["clef", "chat"]);
+export type JudgeBackend = z.infer<typeof JudgeBackendSchema>;
+
 export const ModelRoutingConfigSchema = z.object({
+  judgeBackend: JudgeBackendSchema,
+  decisionModel: z.string(),
+  generatorModel: z.string(),
+  goalThresholdPct: z.number().int().min(50).max(99),
   judgeModel: z.string(),
   plannerModel: z.string(),
   visionActorModel: z.string(),
@@ -125,6 +132,10 @@ export const ModelRoutingConfigSchema = z.object({
 export type ModelRoutingConfig = z.infer<typeof ModelRoutingConfigSchema>;
 
 export const DEFAULT_MODEL_ROUTING: ModelRoutingConfig = {
+  judgeBackend: "clef",
+  decisionModel: "clef:cloud",
+  generatorModel: "kimi-k3.1-pro:cloud",
+  goalThresholdPct: 90,
   judgeModel: "gemma4:31b-cloud",
   plannerModel: "kimi-k3.1-pro:cloud",
   visionActorModel: "deepseek-v4.1-flash:cloud",

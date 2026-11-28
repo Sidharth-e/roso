@@ -11,13 +11,19 @@ use crate::capture::{
     ActiveWindowMetadata, GrayThumbnail, ScreenMetrics, DIFF_THUMBNAIL_WIDTH,
     MAX_DOWNSCALED_WIDTH,
 };
+use crate::checks::{evaluate_check, CheckObservation, CheckOutcome, StepCheck};
 use crate::classifier::{
-    AgentError, ClassifyTaskContext, CreatePlanContext, NextActionContext, OllamaAgentClient,
-    PlannedActionDecision, RecoveryContext, TaskClassification, VerifyStepContext,
+    AgentError, ClassifyTaskContext, CreatePlanContext, FinalResponseContext, NextActionContext,
+    OllamaAgentClient, PlannedActionDecision, RecoveryContext, StepVerification,
+    TaskClassification, VerifyStepContext,
 };
 use crate::config::{
-    append_history_record, is_cloud_endpoint, AppConfig, ModelRoutingConfig, TaskHistoryRecord,
-    TaskStepRecord, CONFIRM_RISKY_ACTIONS, MAX_STEPS, STEP_DELAY_MS,
+    append_history_record, is_cloud_endpoint, AppConfig, JudgeBackend, ModelRoutingConfig,
+    TaskHistoryRecord, TaskStepRecord, CONFIRM_RISKY_ACTIONS, MAX_STEPS, STEP_DELAY_MS,
+};
+use crate::decision::{
+    build_classify_request, build_verify_request, classification_from_answers,
+    observation_fallback, verdict_from_answers,
 };
 use crate::ocr::{
     extract_ax_elements, extract_ocr_targets, focused_element_info, merge_targets,
@@ -42,6 +48,10 @@ use uuid::Uuid;
 const MAX_RECOVERY_PLANS: u32 = 3;
 const MAX_TRACE_ENTRIES: usize = 120;
 const CONFIRMATION_TIMEOUT_SECS: i64 = 60;
+const MAX_PLAN_STEPS: usize = 10;
+const FINAL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
+const WAIT_FOR_MIN_MS: u64 = 500;
+const WAIT_FOR_MAX_MS: u64 = 15_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -452,6 +462,268 @@ impl TaskEngine {
             .is_some_and(|id| id == task_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_role_trace(
+        &self,
+        app_handle: &AppHandle,
+        task_id: &str,
+        stage: &str,
+        role: &str,
+        model: &str,
+        title: String,
+        content: String,
+        step_number: Option<u32>,
+        status: &str,
+    ) {
+        self.push_trace(
+            app_handle,
+            task_id,
+            OrchestrationTraceEntry {
+                id: Uuid::new_v4().to_string(),
+                timestamp: Utc::now(),
+                stage: stage.to_string(),
+                role: role.to_string(),
+                model: model.to_string(),
+                title,
+                content,
+                step_number,
+                status: status.to_string(),
+            },
+        );
+    }
+
+    /// Records a failed judge attempt. Permanent Clef errors (auth, plan, unknown model,
+    /// bad request) disable Clef for the rest of the task so later checks skip straight
+    /// to the chat judge.
+    fn note_judge_failure(
+        &self,
+        app_handle: &AppHandle,
+        task_id: &str,
+        attempt: &JudgeAttempt,
+        err: &AgentError,
+        clef_available: &mut bool,
+        step_number: Option<u32>,
+    ) {
+        let (model, permanent) = match attempt {
+            JudgeAttempt::Clef(m) => (
+                m.as_str(),
+                matches!(err, AgentError::UpstreamStatus { status, .. }
+                    if (400..500).contains(status) && !matches!(status, 408 | 413 | 429)),
+            ),
+            JudgeAttempt::Chat(m) => (m.as_str(), false),
+        };
+        if permanent {
+            *clef_available = false;
+        }
+        let suffix = if permanent {
+            "; using the chat judge for the rest of this task"
+        } else {
+            "; trying the next judge"
+        };
+        self.push_role_trace(
+            app_handle,
+            task_id,
+            "fallback",
+            "judge",
+            model,
+            "Judge fallback".to_string(),
+            format!("Judge {model} unavailable ({err}){suffix}."),
+            step_number,
+            "warning",
+        );
+    }
+
+    /// Classifies the task with each judge backend in order. `Err` only when all fail.
+    #[allow(clippy::too_many_arguments)]
+    async fn judge_classify(
+        &self,
+        app_handle: &AppHandle,
+        task_id: &str,
+        base_url: &str,
+        api_key: &str,
+        routing: &ModelRoutingConfig,
+        ctx: ClassifyTaskContext,
+        clef_available: &mut bool,
+    ) -> Result<(TaskClassification, String), AgentError> {
+        let mut last_err = AgentError::Http("no judge model configured".to_string());
+        for attempt in judge_attempt_order(routing) {
+            let res = match &attempt {
+                JudgeAttempt::Clef(_) if !*clef_available => continue,
+                JudgeAttempt::Clef(model) => self
+                    .client
+                    .post_systemone(base_url, api_key, &build_classify_request(model, &ctx))
+                    .await
+                    .and_then(|resp| classification_from_answers(&resp)),
+                JudgeAttempt::Chat(model) => {
+                    self.client
+                        .classify_task(base_url, api_key, model, ctx.clone())
+                        .await
+                }
+            };
+            match res {
+                Ok(cls) => {
+                    let (JudgeAttempt::Clef(model) | JudgeAttempt::Chat(model)) = attempt;
+                    return Ok((cls, model));
+                }
+                Err(err) => {
+                    self.note_judge_failure(app_handle, task_id, &attempt, &err, clef_available, None);
+                    last_err = err;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Verifies a step with each judge backend in order. With Clef, the generator writes
+    /// the observation and recovery hint only when they are needed: a step that did not
+    /// succeed, or (`explain_unmet_goal`) a completion claim Clef does not accept.
+    #[allow(clippy::too_many_arguments)]
+    async fn judge_verify(
+        &self,
+        app_handle: &AppHandle,
+        task_id: &str,
+        base_url: &str,
+        api_key: &str,
+        routing: &ModelRoutingConfig,
+        ctx: VerifyStepContext,
+        explain_unmet_goal: bool,
+        clef_available: &mut bool,
+    ) -> Result<(StepVerification, String), AgentError> {
+        let mut last_err = AgentError::Http("no judge model configured".to_string());
+        for attempt in judge_attempt_order(routing) {
+            match &attempt {
+                JudgeAttempt::Clef(_) if !*clef_available => continue,
+                JudgeAttempt::Clef(model) => {
+                    let verdict = self
+                        .client
+                        .post_systemone(base_url, api_key, &build_verify_request(model, &ctx))
+                        .await
+                        .and_then(|resp| verdict_from_answers(&resp, routing.goal_threshold_pct));
+                    let verdict = match verdict {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.note_judge_failure(
+                                app_handle,
+                                task_id,
+                                &attempt,
+                                &err,
+                                clef_available,
+                                Some(ctx.step_number),
+                            );
+                            last_err = err;
+                            continue;
+                        }
+                    };
+                    let summary = observation_fallback(&verdict);
+                    let mut ver = StepVerification {
+                        thinking: summary.clone(),
+                        status: verdict.status.clone(),
+                        observation: summary,
+                        goal_achieved: verdict.goal_achieved,
+                        recovery_hint: None,
+                    };
+                    let needs_text = !verdict.goal_achieved
+                        && (verdict.status != "succeeded" || explain_unmet_goal);
+                    if needs_text {
+                        match self
+                            .client
+                            .describe_step_outcome(
+                                base_url,
+                                api_key,
+                                &routing.generator_model,
+                                ctx.clone(),
+                                &verdict.status,
+                            )
+                            .await
+                        {
+                            Ok(narrative) => {
+                                ver.observation = narrative.observation;
+                                ver.recovery_hint = narrative.recovery_hint;
+                            }
+                            Err(err) => self.push_role_trace(
+                                app_handle,
+                                task_id,
+                                "verify",
+                                "generator",
+                                &routing.generator_model,
+                                "Generator unavailable".to_string(),
+                                format!("Could not explain the step ({err}); using the judge summary."),
+                                Some(ctx.step_number),
+                                "warning",
+                            ),
+                        }
+                    }
+                    return Ok((ver, model.clone()));
+                }
+                JudgeAttempt::Chat(model) => {
+                    match self
+                        .client
+                        .verify_step_outcome(base_url, api_key, model, ctx.clone())
+                        .await
+                    {
+                        Ok(ver) => return Ok((ver, model.clone())),
+                        Err(err) => {
+                            self.note_judge_failure(
+                                app_handle,
+                                task_id,
+                                &attempt,
+                                &err,
+                                clef_available,
+                                Some(ctx.step_number),
+                            );
+                            last_err = err;
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Generator: the reply the user sees when a task ends. Falls back to the actor's
+    /// own summary if the generator fails or is slow.
+    #[allow(clippy::too_many_arguments)]
+    async fn final_user_response(
+        &self,
+        app_handle: &AppHandle,
+        task_id: &str,
+        base_url: &str,
+        api_key: &str,
+        routing: &ModelRoutingConfig,
+        goal: &str,
+        outcome: &str,
+        actor_summary: String,
+        recent_steps: &[String],
+    ) -> String {
+        let ctx = FinalResponseContext {
+            goal: goal.to_string(),
+            outcome: outcome.to_string(),
+            actor_summary: actor_summary.clone(),
+            recent_steps: recent_steps.to_vec(),
+        };
+        let res = tokio::time::timeout(
+            FINAL_RESPONSE_TIMEOUT,
+            self.client
+                .compose_final_response(base_url, api_key, &routing.generator_model, ctx),
+        )
+        .await
+        .unwrap_or_else(|_| Err(AgentError::Http("generator timed out".to_string())));
+        if let Err(err) = &res {
+            self.push_role_trace(
+                app_handle,
+                task_id,
+                "finalize",
+                "generator",
+                &routing.generator_model,
+                "Generator reply unavailable".to_string(),
+                format!("Using the agent's summary ({err})."),
+                None,
+                "warning",
+            );
+        }
+        choose_final_text(res, actor_summary)
+    }
+
     async fn run_task_loop(
         self: Arc<Self>,
         app_handle: AppHandle,
@@ -515,7 +787,11 @@ impl TaskEngine {
 
         let routing = initial_cfg.models.clone();
         let max_steps = MAX_STEPS;
-        let mut plan_steps: Vec<String> = Vec::new();
+        let mut plan_steps: Vec<String>;
+        // Postcondition per plan step, and which steps a check has already confirmed.
+        let mut plan_checks: Vec<StepCheck> = Vec::new();
+        let mut plan_verified: Vec<bool> = Vec::new();
+        let mut done_check_rejected = false;
         let mut recent_steps: Vec<String> = Vec::new();
         let mut stalled_action_signatures: Vec<String> = Vec::new();
         let mut all_action_signatures: Vec<String> = Vec::new();
@@ -599,7 +875,7 @@ impl TaskEngine {
             &task_id,
             TaskPhase::Classifying,
             "judge",
-            &routing.judge_model,
+            judge_stage_model(&routing),
             Some("Judge model analyzing goal and screen...".to_string()),
         );
 
@@ -611,93 +887,33 @@ impl TaskEngine {
             base64_jpeg: initial_cap.annotated_jpeg.clone(),
         };
 
-        let mut judge_model_used = routing.judge_model.clone();
-        let classification = match self
-            .client
-            .classify_task(
+        let mut clef_available = true;
+        let (classification, judge_model_used) = match self
+            .judge_classify(
+                &app_handle,
+                &task_id,
                 &initial_base_url,
                 &initial_api_key,
-                &routing.judge_model,
-                classify_ctx.clone(),
+                &routing,
+                classify_ctx,
+                &mut clef_available,
             )
             .await
         {
-            Ok(cls) => cls,
-            Err(primary_err) => {
-                if routing.judge_model != routing.vision_actor_model {
-                    self.push_trace(
-                        &app_handle,
-                        &task_id,
-                        OrchestrationTraceEntry {
-                            id: Uuid::new_v4().to_string(),
-                            timestamp: Utc::now(),
-                            stage: "fallback".to_string(),
-                            role: "judge".to_string(),
-                            model: routing.judge_model.clone(),
-                            title: "Judge model fallback".to_string(),
-                            content: format!(
-                                "Judge {} unavailable ({}); retrying with {}.",
-                                routing.judge_model, primary_err, routing.vision_actor_model
-                            ),
-                            step_number: None,
-                            status: "warning".to_string(),
-                        },
-                    );
-                    match self
-                        .client
-                        .classify_task(
-                            &initial_base_url,
-                            &initial_api_key,
-                            &routing.vision_actor_model,
-                            classify_ctx,
-                        )
-                        .await
-                    {
-                        Ok(cls) => {
-                            judge_model_used = routing.vision_actor_model.clone();
-                            cls
-                        }
-                        Err(fallback_err) => {
-                            self.push_trace(
-                                &app_handle,
-                                &task_id,
-                                OrchestrationTraceEntry {
-                                    id: Uuid::new_v4().to_string(),
-                                    timestamp: Utc::now(),
-                                    stage: "classify".to_string(),
-                                    role: "judge".to_string(),
-                                    model: routing.vision_actor_model.clone(),
-                                    title: "Heuristic classification fallback".to_string(),
-                                    content: format!(
-                                        "Model judge unavailable ({fallback_err}); using local classification."
-                                    ),
-                                    step_number: None,
-                                    status: "warning".to_string(),
-                                },
-                            );
-                            fallback_classification(&goal)
-                        }
-                    }
-                } else {
-                    self.push_trace(
-                        &app_handle,
-                        &task_id,
-                        OrchestrationTraceEntry {
-                            id: Uuid::new_v4().to_string(),
-                            timestamp: Utc::now(),
-                            stage: "classify".to_string(),
-                            role: "judge".to_string(),
-                            model: routing.judge_model.clone(),
-                            title: "Heuristic classification fallback".to_string(),
-                            content: format!(
-                                "Model judge unavailable ({primary_err}); using local classification."
-                            ),
-                            step_number: None,
-                            status: "warning".to_string(),
-                        },
-                    );
-                    fallback_classification(&goal)
-                }
+            Ok(found) => found,
+            Err(err) => {
+                self.push_role_trace(
+                    &app_handle,
+                    &task_id,
+                    "classify",
+                    "judge",
+                    &routing.judge_model,
+                    "Heuristic classification fallback".to_string(),
+                    format!("Model judge unavailable ({err}); using local classification."),
+                    None,
+                    "warning",
+                );
+                (fallback_classification(&goal), "local-heuristic".to_string())
             }
         };
 
@@ -733,7 +949,8 @@ impl TaskEngine {
             },
         );
 
-        if classification.needs_dedicated_planner || classification.initial_plan_steps.is_empty() {
+        let fast_plan = plan_without_planner(&classification, &goal);
+        if fast_plan.is_none() {
             self.set_active_stage(
                 &app_handle,
                 &task_id,
@@ -804,6 +1021,7 @@ impl TaskEngine {
             match plan_res {
                 Ok(plan) => {
                     plan_steps = plan.steps.clone();
+                    plan_checks = align_checks(plan.checks.clone(), plan_steps.len());
                     {
                         let mut st = self.state.lock();
                         if st.task_id.as_deref() == Some(&task_id) && st.phase.is_active() {
@@ -846,13 +1064,11 @@ impl TaskEngine {
                     );
                 }
                 Err(err) => {
-                    if !classification.initial_plan_steps.is_empty() {
-                        plan_steps = classification.initial_plan_steps.clone();
-                        {
-                            let mut st = self.state.lock();
-                            if st.task_id.as_deref() == Some(&task_id) && st.phase.is_active() {
-                                st.plan_steps = plan_steps.clone();
-                            }
+                    plan_steps = planner_failure_plan(&classification, &goal);
+                    {
+                        let mut st = self.state.lock();
+                        if st.task_id.as_deref() == Some(&task_id) && st.phase.is_active() {
+                            st.plan_steps = plan_steps.clone();
                         }
                     }
                     self.push_trace(
@@ -864,8 +1080,8 @@ impl TaskEngine {
                             stage: "plan".to_string(),
                             role: "planner".to_string(),
                             model: planner_model_used,
-                            title: "Using Judge initial plan".to_string(),
-                            content: format!("Dedicated planner skipped ({err})."),
+                            title: "Planner unavailable".to_string(),
+                            content: format!("Planner failed ({err}); continuing with: {}.", plan_steps.join(" | ")),
                             step_number: None,
                             status: "warning".to_string(),
                         },
@@ -873,7 +1089,7 @@ impl TaskEngine {
                 }
             }
         } else {
-            plan_steps = classification.initial_plan_steps.clone();
+            plan_steps = fast_plan.unwrap_or_default();
             {
                 let mut st = self.state.lock();
                 if st.task_id.as_deref() == Some(&task_id) && st.phase.is_active() {
@@ -1032,7 +1248,7 @@ impl TaskEngine {
                 goal: goal.clone(),
                 task_category: classification.category.clone(),
                 actor_role: actor_role.to_string(),
-                plan_steps: plan_steps.clone(),
+                plan_steps: actor_plan_lines(&plan_steps, &plan_checks, &plan_verified),
                 step_number: step_num + 1,
                 max_steps,
                 active_app: before_cap.active_window.app_name.clone(),
@@ -1171,6 +1387,8 @@ impl TaskEngine {
 
             if plan_steps.is_empty() && !decision.plan_steps.is_empty() {
                 plan_steps = decision.plan_steps.clone();
+                plan_checks.clear();
+                plan_verified.clear();
                 {
                     let mut st = self.state.lock();
                     if st.task_id.as_deref() == Some(&task_id) && st.phase.is_active() {
@@ -1375,7 +1593,7 @@ impl TaskEngine {
                 let mut repetition_warned = false;
 
                 if !is_terminal {
-                    let rep_level = if matches!(action, AgentAction::Wait { .. }) {
+                    let rep_level = if matches!(action, AgentAction::Wait { .. } | AgentAction::WaitFor { .. }) {
                         if consecutive_waits >= 6 {
                             RepetitionLevel::Abort
                         } else if consecutive_waits >= 4 {
@@ -1399,7 +1617,7 @@ impl TaskEngine {
                     match rep_level {
                         RepetitionLevel::Abort => {
                             step_num += 1;
-                            let msg = if matches!(action, AgentAction::Wait { .. }) {
+                            let msg = if matches!(action, AgentAction::Wait { .. } | AgentAction::WaitFor { .. }) {
                                 "Stopped: waited repeatedly without the page or app changing."
                                     .to_string()
                             } else {
@@ -1503,13 +1721,91 @@ impl TaskEngine {
 
                 match &action {
                     AgentAction::Done { summary } => {
-                        if routing.enable_judge_verification {
+                        let final_check = plan_checks
+                            .get(plan_steps.len().saturating_sub(1))
+                            .cloned()
+                            .unwrap_or_default();
+                        let done_gate = if routing.enable_judge_verification {
+                            let outcome = evaluate_check(
+                                &final_check,
+                                &CheckObservation {
+                                    app_name: &before_cap.active_window.app_name,
+                                    window_title: &before_cap.active_window.window_title,
+                                    screen_lines: &before_cap.target_map.formatted_lines,
+                                },
+                            );
+                            done_check_gate(&final_check, outcome, done_check_rejected)
+                        } else {
+                            DoneGate::Accept
+                        };
+
+                        if done_gate == DoneGate::Reject {
+                            done_check_rejected = true;
+                            let note = format!(
+                                "Plan check not met yet: {}.",
+                                final_check.describe()
+                            );
+                            self.push_role_trace(
+                                &app_handle,
+                                &task_id,
+                                "verify",
+                                "check",
+                                "local",
+                                "Completion check failed".to_string(),
+                                note.clone(),
+                                Some(step_num),
+                                "warning",
+                            );
+                            push_recent_step(
+                                &mut recent_steps,
+                                format!("DONE REJECTED: {note} Finish that, or verify it on screen before returning done."),
+                            );
+                            let step_rec = TaskStepRecord {
+                                step_number: step_num,
+                                timestamp: Utc::now(),
+                                action_type: action_label,
+                                description: action_desc,
+                                narration: item_decision.narration.clone(),
+                                status: "retrying".to_string(),
+                                target_ocr_id: item_decision.target_ocr_id,
+                                target_x: Some(cue_x),
+                                target_y: Some(cue_y),
+                                verification_note: Some(note),
+                                model: Some(used_actor_model.clone()),
+                                thought: (!item_decision.thought.is_empty())
+                                    .then(|| item_decision.thought.clone()),
+                            };
+                            self.record_step(
+                                &app_handle,
+                                &task_id,
+                                step_num,
+                                item_decision.plan_step_index,
+                                &before_cap.active_window.app_name,
+                                step_rec,
+                            );
+                            break;
+                        }
+                        if routing.enable_judge_verification && done_gate == DoneGate::Accept {
+                            self.push_role_trace(
+                                &app_handle,
+                                &task_id,
+                                "verify",
+                                "check",
+                                "local",
+                                "Completion verified by plan check".to_string(),
+                                final_check.describe(),
+                                Some(step_num),
+                                "success",
+                            );
+                        }
+
+                        if done_gate == DoneGate::AskJudge {
                             self.set_active_stage(
                                 &app_handle,
                                 &task_id,
                                 TaskPhase::Verifying,
                                 "judge",
-                                &routing.judge_model,
+                                judge_stage_model(&routing),
                                 Some("Judge verifying task completion...".to_string()),
                             );
                             let verify_ctx = VerifyStepContext {
@@ -1526,34 +1822,21 @@ impl TaskEngine {
                                 visible_targets: before_cap.target_map.formatted_lines.clone(),
                                 after_base64_jpeg: before_cap.annotated_jpeg.clone(),
                             };
-                            let mut judge_ver_model = routing.judge_model.clone();
-                            let judge_res = match self
-                                .client
-                                .verify_step_outcome(
+                            let judge_res = self
+                                .judge_verify(
+                                    &app_handle,
+                                    &task_id,
                                     &cycle_base_url,
                                     &cycle_api_key,
-                                    &routing.judge_model,
-                                    verify_ctx.clone(),
+                                    &routing,
+                                    verify_ctx,
+                                    true,
+                                    &mut clef_available,
                                 )
-                                .await
-                            {
-                                Ok(v) => Ok(v),
-                                Err(_) if routing.judge_model != routing.vision_actor_model => {
-                                    judge_ver_model = routing.vision_actor_model.clone();
-                                    self.client
-                                        .verify_step_outcome(
-                                            &cycle_base_url,
-                                            &cycle_api_key,
-                                            &routing.vision_actor_model,
-                                            verify_ctx,
-                                        )
-                                        .await
-                                }
-                                Err(e) => Err(e),
-                            };
+                                .await;
 
                             match judge_res {
-                                Ok(ver) => {
+                                Ok((ver, judge_ver_model)) => {
                                     done_verify_errors = 0;
                                     if !ver.goal_achieved {
                                         done_rejections += 1;
@@ -1665,7 +1948,7 @@ impl TaskEngine {
                                             timestamp: Utc::now(),
                                             stage: "verify".to_string(),
                                             role: "judge".to_string(),
-                                            model: judge_ver_model,
+                                            model: judge_stage_model(&routing).to_string(),
                                             title: "Judge completion check failed".to_string(),
                                             content: err.to_string(),
                                             step_number: Some(step_num),
@@ -1704,9 +1987,26 @@ impl TaskEngine {
                             }
                         }
 
+                        let reply = self
+                            .final_user_response(
+                                &app_handle,
+                                &task_id,
+                                &cycle_base_url,
+                                &cycle_api_key,
+                                &routing,
+                                &goal,
+                                "completed",
+                                summary.clone(),
+                                &recent_steps,
+                            )
+                            .await;
+                        if *stop_rx.borrow() || !self.is_current_task(&task_id) {
+                            return;
+                        }
+
                         let cue = PointerCuePayload {
                             id: Uuid::new_v4().to_string(),
-                            message: summary.clone(),
+                            message: reply.clone(),
                             action_badge: "Done".to_string(),
                             target_x: cue_x,
                             target_y: cue_y,
@@ -1748,16 +2048,32 @@ impl TaskEngine {
                             &task_id,
                             TaskPhase::Completed,
                             "completed",
-                            summary.clone(),
+                            reply,
                             None,
                         );
                         show_tray_popover(&app_handle, false);
                         return;
                     }
                     AgentAction::Fail { reason } => {
+                        let reply = self
+                            .final_user_response(
+                                &app_handle,
+                                &task_id,
+                                &cycle_base_url,
+                                &cycle_api_key,
+                                &routing,
+                                &goal,
+                                "failed",
+                                reason.clone(),
+                                &recent_steps,
+                            )
+                            .await;
+                        if *stop_rx.borrow() || !self.is_current_task(&task_id) {
+                            return;
+                        }
                         let cue = PointerCuePayload {
                             id: Uuid::new_v4().to_string(),
-                            message: reason.clone(),
+                            message: reply.clone(),
                             action_badge: "Blocked".to_string(),
                             target_x: cue_x,
                             target_y: cue_y,
@@ -1799,7 +2115,7 @@ impl TaskEngine {
                             &task_id,
                             TaskPhase::Failed,
                             "failed",
-                            reason.clone(),
+                            reply,
                             Some(reason.clone()),
                         );
                         show_tray_popover(&app_handle, false);
@@ -2057,7 +2373,10 @@ impl TaskEngine {
                 let stop_for_exec = Arc::clone(&stop_flag);
                 let active_pid = before_cap.active_window.process_id;
                 let expected_label_for_ax = target_text.clone();
-                let exec_res = tokio::task::spawn_blocking(move || {
+                let exec_res = if let AgentAction::WaitFor { check, timeout_ms } = &action {
+                    Ok(wait_for_check(check, *timeout_ms, &mut stop_rx).await)
+                } else {
+                    tokio::task::spawn_blocking(move || {
                     if let AgentAction::Click {
                         x,
                         y,
@@ -2079,8 +2398,9 @@ impl TaskEngine {
                         }
                     }
                     execute_action(&action_for_exec, metrics, &stop_for_exec)
-                })
-                .await;
+                    })
+                    .await
+                };
 
                 if is_mouse_action {
                     set_hud_ignores_mouse_events(&app_handle, false);
@@ -2173,7 +2493,7 @@ impl TaskEngine {
                 );
                 all_action_signatures.push(action_sig.clone());
                 turn_signatures.push(action_sig);
-                if matches!(action, AgentAction::Wait { .. }) {
+                if matches!(action, AgentAction::Wait { .. } | AgentAction::WaitFor { .. }) {
                     consecutive_waits += 1;
                 } else {
                     consecutive_waits = 0;
@@ -2196,7 +2516,12 @@ impl TaskEngine {
                 last_err_text = err_text.clone();
 
                 if err_text.is_some()
-                    || matches!(action, AgentAction::Wait { .. } | AgentAction::ReadClipboard)
+                    || matches!(
+                        action,
+                        AgentAction::Wait { .. }
+                            | AgentAction::WaitFor { .. }
+                            | AgentAction::ReadClipboard
+                    )
                 {
                     break;
                 }
@@ -2306,8 +2631,10 @@ impl TaskEngine {
             let visual_diff_pct =
                 compute_thumbnail_diff_ratio(&before_cap.thumbnail, &after_cap.thumbnail) * 100.0;
             let focused_value_changed = before_cap.focused_value != after_cap.focused_value;
-            let action_output_changed = matches!(last_action, AgentAction::ReadClipboard)
-                && last_action_output_note.is_some();
+            let action_output_changed = matches!(
+                last_action,
+                AgentAction::ReadClipboard | AgentAction::WaitFor { .. }
+            ) && last_action_output_note.is_some();
 
             let local_ver = evaluate_local_verification(
                 &before_cap.active_window,
@@ -2335,7 +2662,47 @@ impl TaskEngine {
             let mut judge_recovery_hint: Option<String> = None;
             let mut verification_summary = local_ver.note.clone();
 
+            // Cheapest check first: the current plan step's postcondition, evaluated locally.
+            let step_idx = last_plan_idx as usize;
+            let step_check = plan_checks.get(step_idx).cloned().unwrap_or_default();
+            let already_verified = plan_verified.get(step_idx).copied().unwrap_or(false);
+            let check_passed = !step_check.is_none()
+                && !already_verified
+                && evaluate_check(
+                    &step_check,
+                    &CheckObservation {
+                        app_name: &after_cap.active_window.app_name,
+                        window_title: &after_cap.active_window.window_title,
+                        screen_lines: &after_cap.target_map.formatted_lines,
+                    },
+                ) == CheckOutcome::Passed;
+            if check_passed {
+                plan_verified.resize(plan_steps.len().max(step_idx + 1), false);
+                plan_verified[step_idx] = true;
+                effective_stalled = false;
+                verification_summary = format!("Check passed: {}", step_check.describe());
+                self.update_last_step_verification(
+                    &app_handle,
+                    &task_id,
+                    step_num,
+                    "verified",
+                    verification_summary.clone(),
+                );
+                self.push_role_trace(
+                    &app_handle,
+                    &task_id,
+                    "verify",
+                    "check",
+                    "local",
+                    format!("Plan step {} verified", step_idx + 1),
+                    step_check.describe(),
+                    Some(step_num),
+                    "success",
+                );
+            }
+
             if routing.enable_judge_verification
+                && !check_passed
                 && (local_ver.step_stalled || batch_repetition_warned)
             {
                 if let Some(reason) = check_sensitive_capture_block(&after_cap, &cycle_base_url) {
@@ -2355,7 +2722,7 @@ impl TaskEngine {
                     &task_id,
                     TaskPhase::Verifying,
                     "judge",
-                    &routing.judge_model,
+                    judge_stage_model(&routing),
                     Some("Judge inspecting screen change...".to_string()),
                 );
                 let verify_ctx = VerifyStepContext {
@@ -2372,39 +2739,26 @@ impl TaskEngine {
                     visible_targets: after_cap.target_map.formatted_lines.clone(),
                     after_base64_jpeg: after_cap.annotated_jpeg.clone(),
                 };
-                let mut judge_ver_model = routing.judge_model.clone();
-                let judge_res = match self
-                    .client
-                    .verify_step_outcome(
+                let judge_res = self
+                    .judge_verify(
+                        &app_handle,
+                        &task_id,
                         &cycle_base_url,
                         &cycle_api_key,
-                        &routing.judge_model,
-                        verify_ctx.clone(),
+                        &routing,
+                        verify_ctx,
+                        false,
+                        &mut clef_available,
                     )
-                    .await
-                {
-                    Ok(v) => Ok(v),
-                    Err(_) if routing.judge_model != routing.vision_actor_model => {
-                        judge_ver_model = routing.vision_actor_model.clone();
-                        self.client
-                            .verify_step_outcome(
-                                &cycle_base_url,
-                                &cycle_api_key,
-                                &routing.vision_actor_model,
-                                verify_ctx,
-                            )
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
+                    .await;
 
-                if let Ok(ver) = judge_res {
+                if let Ok((ver, judge_ver_model)) = judge_res {
                     let trace_status = if ver.status == "succeeded" || ver.goal_achieved {
                         "success"
                     } else {
                         "warning"
                     };
-                    let trace_content = if ver.thinking.is_empty() {
+                    let trace_content = if ver.thinking.is_empty() || ver.thinking == ver.observation {
                         ver.observation.clone()
                     } else {
                         format!("{} — {}", ver.thinking, ver.observation)
@@ -2604,14 +2958,13 @@ impl TaskEngine {
                     recovery_count += 1;
                     consecutive_stalls = 0;
                     let splice_idx = (last_plan_idx as usize).min(plan_steps.len());
-                    let mut spliced = Vec::new();
-                    spliced.extend(plan_steps[..splice_idx].iter().cloned());
-                    spliced.extend(rec_plan.recovery_steps.iter().cloned());
-                    if splice_idx + 1 < plan_steps.len() {
-                        spliced.extend(plan_steps[splice_idx + 1..].iter().cloned());
-                    }
-                    spliced.truncate(10);
-                    plan_steps = spliced;
+                    (plan_steps, plan_checks) = splice_recovery(
+                        &plan_steps,
+                        &plan_checks,
+                        splice_idx,
+                        &rec_plan.recovery_steps,
+                    );
+                    plan_verified.truncate(splice_idx);
                     {
                         let mut st = self.state.lock();
                         if st.task_id.as_deref() == Some(&task_id) && st.phase.is_active() {
@@ -3182,6 +3535,186 @@ async fn adaptive_inter_batch_settle(
     }
 }
 
+/// One judge backend attempt, in the order they are tried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum JudgeAttempt {
+    Clef(String),
+    Chat(String),
+}
+
+fn judge_stage_model(routing: &ModelRoutingConfig) -> &str {
+    match routing.judge_backend {
+        JudgeBackend::Clef => &routing.decision_model,
+        JudgeBackend::Chat => &routing.judge_model,
+    }
+}
+
+/// What to do with a `done` claim given the final plan step's check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DoneGate {
+    /// A strong check proves the outcome: finish without a model call.
+    Accept,
+    /// The check fails: send the actor back once, without a model call.
+    Reject,
+    /// No usable check (or it already rejected once): ask the judge.
+    AskJudge,
+}
+
+pub(crate) fn done_check_gate(check: &StepCheck, outcome: CheckOutcome, already_rejected: bool) -> DoneGate {
+    match outcome {
+        CheckOutcome::Passed if check.is_strong() => DoneGate::Accept,
+        CheckOutcome::Failed if !already_rejected => DoneGate::Reject,
+        _ => DoneGate::AskJudge,
+    }
+}
+
+pub(crate) fn judge_attempt_order(routing: &ModelRoutingConfig) -> Vec<JudgeAttempt> {
+    let mut order = Vec::with_capacity(3);
+    if routing.judge_backend == JudgeBackend::Clef {
+        order.push(JudgeAttempt::Clef(routing.decision_model.clone()));
+    }
+    order.push(JudgeAttempt::Chat(routing.judge_model.clone()));
+    if routing.vision_actor_model != routing.judge_model {
+        order.push(JudgeAttempt::Chat(routing.vision_actor_model.clone()));
+    }
+    order
+}
+
+/// Plan to use without calling the planner, or `None` when the planner should run.
+pub(crate) fn plan_without_planner(cls: &TaskClassification, goal: &str) -> Option<Vec<String>> {
+    if cls.needs_dedicated_planner {
+        return None;
+    }
+    if !cls.initial_plan_steps.is_empty() {
+        return Some(cls.initial_plan_steps.clone());
+    }
+    (cls.complexity == "simple").then(|| vec![goal.to_string()])
+}
+
+pub(crate) fn planner_failure_plan(cls: &TaskClassification, goal: &str) -> Vec<String> {
+    if cls.initial_plan_steps.is_empty() {
+        vec![goal.to_string()]
+    } else {
+        cls.initial_plan_steps.clone()
+    }
+}
+
+pub(crate) fn align_checks(mut checks: Vec<StepCheck>, len: usize) -> Vec<StepCheck> {
+    checks.resize(len, StepCheck::None);
+    checks
+}
+
+/// Replaces the plan step at `idx` with the recovery steps (appends when `idx` is past the end).
+pub(crate) fn splice_recovery(
+    steps: &[String],
+    checks: &[StepCheck],
+    idx: usize,
+    recovery_steps: &[String],
+) -> (Vec<String>, Vec<StepCheck>) {
+    let idx = idx.min(steps.len());
+    let checks = align_checks(checks.to_vec(), steps.len());
+    let tail = (idx + 1).min(steps.len());
+    let mut out_steps: Vec<String> = steps[..idx].to_vec();
+    let mut out_checks: Vec<StepCheck> = checks[..idx].to_vec();
+    out_steps.extend(recovery_steps.iter().cloned());
+    out_checks.extend(recovery_steps.iter().map(|_| StepCheck::None));
+    out_steps.extend(steps[tail..].iter().cloned());
+    out_checks.extend(checks[tail..].iter().cloned());
+    out_steps.truncate(MAX_PLAN_STEPS);
+    out_checks.truncate(MAX_PLAN_STEPS);
+    (out_steps, out_checks)
+}
+
+/// Plan lines shown to the actor: each step with its check and whether it is verified.
+pub(crate) fn actor_plan_lines(steps: &[String], checks: &[StepCheck], verified: &[bool]) -> Vec<String> {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(i, step)| {
+            let check = checks.get(i).unwrap_or(&StepCheck::None);
+            if check.is_none() {
+                step.clone()
+            } else if verified.get(i).copied().unwrap_or(false) {
+                format!("{step} (VERIFIED: {})", check.describe())
+            } else {
+                format!("{step} (done when: {})", check.describe())
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn choose_final_text(generated: Result<String, AgentError>, actor_summary: String) -> String {
+    generated.unwrap_or(actor_summary)
+}
+
+/// Observes what a check needs (window, file system, or a local screen capture) and evaluates it.
+fn observe_and_evaluate_check(check: &StepCheck) -> CheckOutcome {
+    if matches!(check, StepCheck::FileExists(_)) {
+        return evaluate_check(
+            check,
+            &CheckObservation {
+                app_name: "",
+                window_title: "",
+                screen_lines: &[],
+            },
+        );
+    }
+    if check.needs_screen_capture() {
+        return match capture_and_ground_screen() {
+            Ok(cap) => evaluate_check(
+                check,
+                &CheckObservation {
+                    app_name: &cap.active_window.app_name,
+                    window_title: &cap.active_window.window_title,
+                    screen_lines: &cap.target_map.formatted_lines,
+                },
+            ),
+            Err(_) => CheckOutcome::NotChecked,
+        };
+    }
+    let win = read_active_window_metadata();
+    evaluate_check(
+        check,
+        &CheckObservation {
+            app_name: &win.app_name,
+            window_title: &win.window_title,
+            screen_lines: &[],
+        },
+    )
+}
+
+/// Executes `wait_for`: polls the check until it passes, times out, or the task stops.
+async fn wait_for_check(
+    check: &StepCheck,
+    timeout_ms: u64,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> Result<crate::automation::ActionExecutionOutput, AutomationError> {
+    let poll = Duration::from_millis(if check.needs_screen_capture() { 700 } else { 150 });
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(timeout_ms);
+    loop {
+        let probe = check.clone();
+        let outcome = tokio::task::spawn_blocking(move || observe_and_evaluate_check(&probe))
+            .await
+            .unwrap_or(CheckOutcome::NotChecked);
+        let elapsed = started.elapsed().as_millis();
+        if outcome == CheckOutcome::Passed {
+            return Ok(crate::automation::ActionExecutionOutput {
+                note: Some(format!("Condition met after {elapsed}ms: {}", check.describe())),
+            });
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AutomationError::CommandFailed(format!(
+                "timed out after {timeout_ms}ms waiting until {}",
+                check.describe()
+            )));
+        }
+        if sleep_interruptible(poll, stop_rx).await {
+            return Err(AutomationError::Cancelled);
+        }
+    }
+}
+
 pub fn select_actor_for_classification(
     classification: &TaskClassification,
     routing: &ModelRoutingConfig,
@@ -3607,6 +4140,34 @@ fn resolve_action_info_from_decision(
                 focus_click_point: None,
             })
         }
+        "wait_for" => {
+            let check = StepCheck::from_parts(
+                decision.check_type.as_deref().unwrap_or_default(),
+                decision.check_value.as_deref().unwrap_or_default(),
+            );
+            if check.is_none() {
+                return Err(
+                    "wait_for needs check_type and check_value (e.g. screen_text_contains + text)"
+                        .to_string(),
+                );
+            }
+            let ((overlay_pos, _, dims, target_text, _), _) =
+                resolve_target_optional(decision, target_map, metrics);
+            Ok(ResolvedActionInfo {
+                action: AgentAction::WaitFor {
+                    check,
+                    timeout_ms: decision
+                        .wait_ms
+                        .unwrap_or(5000)
+                        .clamp(WAIT_FOR_MIN_MS, WAIT_FOR_MAX_MS),
+                },
+                overlay_pos,
+                dims,
+                target_text,
+                target_is_interactive: false,
+                focus_click_point: None,
+            })
+        }
         "wait" => {
             let ((overlay_pos, _, dims, target_text, _), _) =
                 resolve_target_optional(decision, target_map, metrics);
@@ -3705,7 +4266,10 @@ pub fn detect_repetition_level(history: &[String], next_sig: &str) -> Repetition
 
 pub fn is_naturally_repeatable_action(action: &AgentAction) -> bool {
     match action {
-        AgentAction::Scroll { .. } | AgentAction::Wait { .. } | AgentAction::Drag { .. } => true,
+        AgentAction::Scroll { .. }
+        | AgentAction::Wait { .. }
+        | AgentAction::WaitFor { .. }
+        | AgentAction::Drag { .. } => true,
         AgentAction::PressKey { key, modifiers } if modifiers.is_empty() => matches!(
             key.trim().to_ascii_lowercase().as_str(),
             "up" | "down"
@@ -3780,7 +4344,7 @@ fn action_badge_text(action: &AgentAction) -> &'static str {
         AgentAction::FocusApp { .. } => "Focus App",
         AgentAction::OpenUrl { .. } => "Open URL",
         AgentAction::OpenPath { .. } => "Open Path",
-        AgentAction::Wait { .. } => "Wait",
+        AgentAction::Wait { .. } | AgentAction::WaitFor { .. } => "Wait",
         AgentAction::Done { .. } => "Done",
         AgentAction::Fail { .. } => "Blocked",
     }
@@ -3827,6 +4391,8 @@ mod tests {
             url: None,
             path: None,
             wait_ms: None,
+            check_type: None,
+            check_value: None,
             requires_confirmation: false,
             summary: None,
             plan_steps: Vec::new(),
@@ -4037,6 +4603,8 @@ mod tests {
                 url: None,
                 path: None,
                 wait_ms: None,
+                check_type: None,
+                check_value: None,
                 requires_confirmation: false,
             },
             crate::classifier::FollowUpAction {
@@ -4060,6 +4628,8 @@ mod tests {
                 url: None,
                 path: None,
                 wait_ms: None,
+                check_type: None,
+                check_value: None,
                 requires_confirmation: false,
             },
         ];
@@ -4205,5 +4775,167 @@ mod tests {
         let general_cls = fallback_classification("Open Calculator and compute 42 * 18");
         assert_eq!(general_cls.category, "general_ui");
         assert!(!general_cls.needs_dedicated_planner);
+    }
+
+    fn cls(complexity: &str, needs_planner: bool, steps: &[&str]) -> TaskClassification {
+        TaskClassification {
+            category: "general_ui".into(),
+            complexity: complexity.into(),
+            recommended_role: "vision_actor".into(),
+            reasoning: String::new(),
+            needs_dedicated_planner: needs_planner,
+            initial_plan_steps: steps.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn simple_task_without_steps_uses_goal_as_plan() {
+        assert_eq!(
+            plan_without_planner(&cls("simple", false, &[]), "open notes"),
+            Some(vec!["open notes".to_string()])
+        );
+    }
+
+    #[test]
+    fn complex_or_flagged_task_goes_to_planner() {
+        assert_eq!(plan_without_planner(&cls("complex", true, &["a"]), "g"), None);
+        assert_eq!(plan_without_planner(&cls("moderate", false, &[]), "g"), None);
+    }
+
+    #[test]
+    fn chat_judge_steps_still_fast_path() {
+        assert_eq!(
+            plan_without_planner(&cls("moderate", false, &["a", "b"]), "g"),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+    }
+
+    #[test]
+    fn planner_failure_falls_back_to_goal() {
+        assert_eq!(planner_failure_plan(&cls("complex", true, &[]), "g"), vec!["g".to_string()]);
+        assert_eq!(planner_failure_plan(&cls("complex", true, &["x"]), "g"), vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn judge_attempt_order_prefers_clef_then_chat() {
+        let routing = ModelRoutingConfig::default();
+        assert_eq!(
+            judge_attempt_order(&routing),
+            vec![
+                JudgeAttempt::Clef(routing.decision_model.clone()),
+                JudgeAttempt::Chat(routing.judge_model.clone()),
+                JudgeAttempt::Chat(routing.vision_actor_model.clone()),
+            ]
+        );
+        let chat_only = ModelRoutingConfig {
+            judge_backend: crate::config::JudgeBackend::Chat,
+            ..ModelRoutingConfig::default()
+        };
+        assert_eq!(
+            judge_attempt_order(&chat_only),
+            vec![
+                JudgeAttempt::Chat(chat_only.judge_model.clone()),
+                JudgeAttempt::Chat(chat_only.vision_actor_model.clone()),
+            ]
+        );
+        let same = ModelRoutingConfig {
+            judge_model: "m".into(),
+            vision_actor_model: "m".into(),
+            ..ModelRoutingConfig::default()
+        };
+        assert_eq!(judge_attempt_order(&same).len(), 2);
+    }
+
+    #[test]
+    fn align_checks_pads_and_truncates() {
+        let c = StepCheck::AppFocused("Notes".into());
+        assert_eq!(align_checks(vec![c.clone()], 3), vec![c.clone(), StepCheck::None, StepCheck::None]);
+        assert_eq!(align_checks(vec![c.clone(), c.clone()], 1), vec![c]);
+    }
+
+    #[test]
+    fn splice_recovery_keeps_checks_aligned() {
+        let steps: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let checks = vec![
+            StepCheck::AppFocused("A".into()),
+            StepCheck::AppFocused("B".into()),
+            StepCheck::AppFocused("C".into()),
+        ];
+        let rec = vec!["r1".to_string(), "r2".to_string()];
+        let (s, c) = splice_recovery(&steps, &checks, 1, &rec);
+        assert_eq!(s, vec!["a", "r1", "r2", "c"]);
+        assert_eq!(
+            c,
+            vec![
+                StepCheck::AppFocused("A".into()),
+                StepCheck::None,
+                StepCheck::None,
+                StepCheck::AppFocused("C".into()),
+            ]
+        );
+        let (s_end, c_end) = splice_recovery(&steps, &checks, 9, &rec);
+        assert_eq!(s_end, vec!["a", "b", "c", "r1", "r2"]);
+        assert_eq!(c_end.len(), 5);
+        let many: Vec<String> = (0..12).map(|i| format!("r{i}")).collect();
+        let (s_cap, c_cap) = splice_recovery(&steps, &checks, 0, &many);
+        assert_eq!(s_cap.len(), 10);
+        assert_eq!(c_cap.len(), 10);
+    }
+
+    #[test]
+    fn actor_plan_lines_show_check_and_verified_state() {
+        let steps = vec!["Open Notes".to_string(), "Type list".to_string()];
+        let checks = vec![StepCheck::AppFocused("Notes".into()), StepCheck::None];
+        let lines = actor_plan_lines(&steps, &checks, &[true, false]);
+        assert_eq!(lines[0], "Open Notes (VERIFIED: app \"Notes\" is focused)");
+        assert_eq!(lines[1], "Type list");
+        let pending = actor_plan_lines(&steps, &checks, &[]);
+        assert_eq!(pending[0], "Open Notes (done when: app \"Notes\" is focused)");
+    }
+
+    #[test]
+    fn done_gate_trusts_only_strong_checks_and_rejects_once() {
+        let strong = StepCheck::FileExists("~/a.txt".into());
+        let weak = StepCheck::AppFocused("Notes".into());
+        assert_eq!(done_check_gate(&strong, CheckOutcome::Passed, false), DoneGate::Accept);
+        assert_eq!(done_check_gate(&weak, CheckOutcome::Passed, false), DoneGate::AskJudge);
+        assert_eq!(done_check_gate(&weak, CheckOutcome::Failed, false), DoneGate::Reject);
+        assert_eq!(done_check_gate(&weak, CheckOutcome::Failed, true), DoneGate::AskJudge);
+        assert_eq!(done_check_gate(&StepCheck::None, CheckOutcome::NotChecked, false), DoneGate::AskJudge);
+    }
+
+    #[test]
+    fn final_response_falls_back_to_actor_summary() {
+        assert_eq!(
+            choose_final_text(Err(AgentError::Http("x".into())), "Saved file".into()),
+            "Saved file"
+        );
+        assert_eq!(
+            choose_final_text(Ok("I saved notes.txt to Desktop.".into()), "Saved file".into()),
+            "I saved notes.txt to Desktop."
+        );
+    }
+
+    #[test]
+    fn resolves_wait_for_and_rejects_missing_check() {
+        let metrics = sample_metrics();
+        let target_map = merge_targets(Vec::new(), Vec::new(), metrics);
+        let mut dec = base_decision("wait_for");
+        dec.check_type = Some("window_title_contains".into());
+        dec.check_value = Some("Results".into());
+        dec.wait_ms = Some(60_000);
+        assert_eq!(
+            resolve_action_from_decision(&dec, &target_map, metrics).unwrap().0,
+            AgentAction::WaitFor {
+                check: StepCheck::WindowTitleContains("Results".into()),
+                timeout_ms: 15_000,
+            }
+        );
+        dec.check_value = None;
+        assert!(resolve_action_from_decision(&dec, &target_map, metrics).is_err());
+        assert!(is_naturally_repeatable_action(&AgentAction::WaitFor {
+            check: StepCheck::None,
+            timeout_ms: 500
+        }));
     }
 }

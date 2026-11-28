@@ -1,7 +1,9 @@
 pub mod automation;
 pub mod capture;
+pub mod checks;
 pub mod classifier;
 pub mod config;
+pub mod decision;
 pub mod engine;
 pub mod ocr;
 pub mod overlay;

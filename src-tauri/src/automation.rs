@@ -1,4 +1,5 @@
 use crate::capture::ScreenMetrics;
+use crate::checks::StepCheck;
 use crate::ocr::focused_element_info;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,11 @@ pub enum AgentAction {
     },
     Wait {
         ms: u64,
+    },
+    /// Poll until `check` passes or `timeout_ms` elapses. Executed by the task engine.
+    WaitFor {
+        check: StepCheck,
+        timeout_ms: u64,
     },
     Done {
         summary: String,
@@ -266,6 +272,7 @@ pub fn action_type_label(action: &AgentAction) -> &'static str {
         AgentAction::OpenUrl { .. } => "open_url",
         AgentAction::OpenPath { .. } => "open_path",
         AgentAction::Wait { .. } => "wait",
+        AgentAction::WaitFor { .. } => "wait_for",
         AgentAction::Done { .. } => "done",
         AgentAction::Fail { .. } => "fail",
     }
@@ -382,6 +389,9 @@ pub fn describe_action(action: &AgentAction) -> String {
         },
         AgentAction::OpenPath { path } => format!("Open path {path}"),
         AgentAction::Wait { ms } => format!("Wait {ms}ms"),
+        AgentAction::WaitFor { check, timeout_ms } => {
+            format!("Wait up to {timeout_ms}ms until {}", check.describe())
+        }
         AgentAction::Done { summary } => format!("Done: {summary}"),
         AgentAction::Fail { reason } => format!("Failed: {reason}"),
     }
@@ -479,7 +489,10 @@ pub fn assess_action_risk(action: &AgentAction, ctx: ActionRiskContext<'_>) -> O
     }
 
     match action {
-        AgentAction::Wait { .. } | AgentAction::Done { .. } | AgentAction::Fail { .. } => None,
+        AgentAction::Wait { .. }
+        | AgentAction::WaitFor { .. }
+        | AgentAction::Done { .. }
+        | AgentAction::Fail { .. } => None,
         AgentAction::Scroll { .. } => {
             if is_sensitive_app(ctx.active_app) {
                 Some(format!(
@@ -1595,6 +1608,9 @@ pub fn execute_action(
             }
             Ok(ActionExecutionOutput { note: None })
         }
+        AgentAction::WaitFor { .. } => Err(AutomationError::InvalidInput(
+            "wait_for is executed by the task engine".to_string(),
+        )),
         AgentAction::Done { .. } | AgentAction::Fail { .. } => {
             Ok(ActionExecutionOutput { note: None })
         }
