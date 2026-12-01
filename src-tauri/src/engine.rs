@@ -1156,6 +1156,8 @@ impl TaskEngine {
             let cycle_base_url = cycle_cfg.resolved_base_url();
             let cycle_api_key = cycle_cfg.resolved_api_key();
 
+            let step_t0 = std::time::Instant::now();
+            let before_cap_cached = cached_capture.is_some();
             let before_cap = match cached_capture.take() {
                 Some(cap) => cap,
                 None => {
@@ -1196,6 +1198,8 @@ impl TaskEngine {
                     }
                 }
             };
+
+            let t_captured = std::time::Instant::now();
 
             if before_cap.active_window.is_system_locked {
                 self.finalize_task(
@@ -1305,6 +1309,7 @@ impl TaskEngine {
                 Err(err) => Err(err),
             };
 
+            let t_decided = std::time::Instant::now();
             let decision = match decision_res {
                 Ok(d) => {
                     consecutive_agent_errors = 0;
@@ -2591,6 +2596,7 @@ impl TaskEngine {
                 continue;
             }
 
+            let t_executed = std::time::Instant::now();
             if wait_until_screen_stable(
                 &before_cap.thumbnail,
                 &last_action,
@@ -2614,6 +2620,7 @@ impl TaskEngine {
                 }
             }
 
+            let t_settled = std::time::Instant::now();
             let after_cap = match tokio::task::spawn_blocking(capture_and_ground_screen).await {
                 Ok(Ok(cap)) => cap,
                 Ok(Err(_)) | Err(_) => {
@@ -2627,6 +2634,32 @@ impl TaskEngine {
                     continue;
                 }
             };
+
+            {
+                let t_after = std::time::Instant::now();
+                let timing = StepTiming {
+                    capture_ms: ms_between(step_t0, t_captured),
+                    capture_cached: before_cap_cached,
+                    decide_ms: ms_between(t_captured, t_decided),
+                    execute_ms: ms_between(t_decided, t_executed),
+                    settle_ms: ms_between(t_executed, t_settled),
+                    after_capture_ms: ms_between(t_settled, t_after),
+                    total_ms: ms_between(step_t0, t_after),
+                };
+                let summary = timing.summary();
+                eprintln!("[roso timing] step {step_num}: {summary}");
+                self.push_role_trace(
+                    &app_handle,
+                    &task_id,
+                    "timing",
+                    "harness",
+                    &used_actor_model,
+                    format!("Step {step_num} took {}", format_ms(timing.total_ms)),
+                    summary,
+                    Some(step_num),
+                    "info",
+                );
+            }
 
             let visual_diff_pct =
                 compute_thumbnail_diff_ratio(&before_cap.thumbnail, &after_cap.thumbnail) * 100.0;
@@ -3396,6 +3429,47 @@ pub fn is_duplicate_url_action(
     }
 }
 
+/// Wall-clock cost of each phase of one agent step, for finding slow spots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepTiming {
+    pub capture_ms: u64,
+    pub capture_cached: bool,
+    pub decide_ms: u64,
+    pub execute_ms: u64,
+    pub settle_ms: u64,
+    pub after_capture_ms: u64,
+    pub total_ms: u64,
+}
+
+impl StepTiming {
+    pub fn summary(&self) -> String {
+        let capture = if self.capture_cached {
+            "reused".to_string()
+        } else {
+            format_ms(self.capture_ms)
+        };
+        format!(
+            "capture {capture} · model {} · act {} · settle {} · re-capture {}",
+            format_ms(self.decide_ms),
+            format_ms(self.execute_ms),
+            format_ms(self.settle_ms),
+            format_ms(self.after_capture_ms),
+        )
+    }
+}
+
+fn ms_between(start: std::time::Instant, end: std::time::Instant) -> u64 {
+    end.saturating_duration_since(start).as_millis() as u64
+}
+
+fn format_ms(ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
 async fn wait_for_window_change_or_timeout(
     before: &ActiveWindowMetadata,
     target_app: Option<&str>,
@@ -3482,7 +3556,7 @@ async fn wait_until_screen_stable(
             }
         }
         _ => {
-            if sleep_interruptible(Duration::from_millis(120), stop_rx).await {
+            if sleep_interruptible(Duration::from_millis(60), stop_rx).await {
                 return true;
             }
         }
@@ -3495,7 +3569,7 @@ async fn wait_until_screen_stable(
     let mut stable_streak = 0u8;
     let max_polls = 18u8;
     for _ in 0..max_polls {
-        if sleep_interruptible(Duration::from_millis(100), stop_rx).await {
+        if sleep_interruptible(Duration::from_millis(70), stop_rx).await {
             return true;
         }
         let Ok(Ok(curr)) = tokio::task::spawn_blocking(capture_active_thumbnail_in_ram).await else {
@@ -3522,16 +3596,16 @@ async fn adaptive_inter_batch_settle(
 ) -> bool {
     match action {
         AgentAction::OpenApp { app_name } | AgentAction::FocusApp { app_name } => {
-            wait_for_window_change_or_timeout(before_win, Some(app_name), 900, 120, stop_rx).await
+            wait_for_window_change_or_timeout(before_win, Some(app_name), 700, 100, stop_rx).await
         }
         AgentAction::OpenUrl { app_name, .. } => {
-            wait_for_window_change_or_timeout(before_win, app_name.as_deref(), 900, 120, stop_rx)
+            wait_for_window_change_or_timeout(before_win, app_name.as_deref(), 700, 100, stop_rx)
                 .await
         }
         AgentAction::OpenPath { .. } => {
-            wait_for_window_change_or_timeout(before_win, None, 900, 120, stop_rx).await
+            wait_for_window_change_or_timeout(before_win, None, 700, 100, stop_rx).await
         }
-        _ => sleep_interruptible(Duration::from_millis(80), stop_rx).await,
+        _ => sleep_interruptible(Duration::from_millis(50), stop_rx).await,
     }
 }
 

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use thiserror::Error;
 
-const MAX_TOTAL_TARGETS: usize = 150;
-const MAX_AX_TARGETS: usize = 90;
+const MAX_TOTAL_TARGETS: usize = 100;
+const MAX_AX_TARGETS: usize = 60;
 const MAX_RAW_OCR_ITEMS: usize = 250;
 
 #[derive(Debug, Error)]
@@ -1070,7 +1070,9 @@ fn extract_raw_ocr_from_rgba(
 
             let request = VNRecognizeTextRequest::new();
             request.setRecognitionLevel(VNRequestTextRecognitionLevel::Accurate);
-            request.setUsesLanguageCorrection(true);
+            // UI labels, shortcuts and file names are not prose; correction is slow and
+            // tends to "fix" them into the wrong words.
+            request.setUsesLanguageCorrection(false);
             request.setAutomaticallyDetectsLanguage(true);
 
             let vn_request_ref: &VNRequest = request.as_ref();

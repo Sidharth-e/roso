@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use xcap::Monitor;
 
-pub const MAX_DOWNSCALED_WIDTH: u32 = 1280;
-const JPEG_QUALITY: u8 = 80;
+pub const MAX_DOWNSCALED_WIDTH: u32 = 1024;
+const JPEG_QUALITY: u8 = 70;
 pub const DIFF_THUMBNAIL_WIDTH: u32 = 256;
 
 #[derive(Debug, Error)]
@@ -729,7 +729,7 @@ mod tests {
     use image::Rgba;
 
     #[test]
-    fn downscales_wide_image_to_1280_and_encodes_raw_base64_without_prefix() {
+    fn downscales_wide_image_to_max_width_and_encodes_raw_base64_without_prefix() {
         let img = RgbaImage::from_pixel(2560, 1440, Rgba([24, 48, 96, 255]));
         let encoded = downscale_and_encode_jpeg_base64(&img).expect("jpeg encode should succeed");
         assert!(!encoded.is_empty());
@@ -739,12 +739,12 @@ mod tests {
             .decode(&encoded)
             .expect("valid base64 output");
         let decoded_img = image::load_from_memory(&decoded_bytes).expect("valid jpeg bytes");
-        assert_eq!(decoded_img.width(), 1280);
-        assert_eq!(decoded_img.height(), 720);
+        assert_eq!(decoded_img.width(), MAX_DOWNSCALED_WIDTH);
+        assert_eq!(decoded_img.height(), MAX_DOWNSCALED_WIDTH * 9 / 16);
     }
 
     #[test]
-    fn preserves_dimensions_when_width_below_1280() {
+    fn preserves_dimensions_when_width_below_max_width() {
         let img = RgbaImage::from_pixel(800, 600, Rgba([120, 130, 140, 255]));
         let encoded = downscale_and_encode_jpeg_base64(&img).expect("jpeg encode should succeed");
         let decoded_bytes = BASE64_STANDARD
@@ -779,8 +779,8 @@ mod tests {
         let encoded = render_annotated_jpeg_base64(&img, &boxes).expect("annotated jpeg");
         let bytes = BASE64_STANDARD.decode(&encoded).expect("valid base64");
         let decoded = image::load_from_memory(&bytes).expect("valid annotated jpeg");
-        assert_eq!(decoded.width(), 1280);
-        assert_eq!(decoded.height(), 800);
+        assert_eq!(decoded.width(), MAX_DOWNSCALED_WIDTH);
+        assert_eq!(decoded.height(), MAX_DOWNSCALED_WIDTH * 5 / 8);
     }
 
     #[cfg(target_os = "macos")]

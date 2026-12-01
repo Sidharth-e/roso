@@ -68,6 +68,8 @@ function traceBadgeProps(stage: string, status: string): {
       return { tone, label: "Fallback" };
     case "complete":
       return { tone, label: "Complete" };
+    case "timing":
+      return { tone: "info", label: "Timing" };
     default:
       return { tone, label: stage };
   }
