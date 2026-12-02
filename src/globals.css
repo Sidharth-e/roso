@@ -164,6 +164,11 @@
     @apply fixed inset-0 h-screen w-screen overflow-hidden bg-transparent pointer-events-none select-none;
   }
 
+  .result-card {
+    @apply mt-1 w-full max-w-[460px] max-h-[220px] overflow-y-auto rounded-2xl border border-primary/15 bg-secondary/40 px-4 py-3 text-left text-[14px] leading-relaxed text-foreground/90;
+    text-wrap: pretty;
+  }
+
   .agent-chip {
     @apply relative inline-flex items-center gap-1.5 overflow-hidden whitespace-nowrap rounded-full py-1 pl-2 pr-2.5 text-[11px] font-semibold text-[#fff];
     border: 1px solid rgb(255 255 255 / 0.35);

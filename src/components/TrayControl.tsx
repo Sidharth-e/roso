@@ -98,9 +98,20 @@ export function TrayControl() {
   const config = configQuery.data;
   const phase = snapshot?.phase ?? "idle";
   const isActive = isActivePhase(phase);
-  const badge = phaseBadgeProps(snapshot?.phase);
   const pendingConf = snapshot?.pendingConfirmation ?? null;
-  const isFinished = phase === "completed" || phase === "failed" || phase === "stopped";
+  // Once the user closes the window on a finished task, its result is dismissed: reopening
+  // shows a fresh prompt instead of the stale answer.
+  const [dismissedTaskId, setDismissedTaskId] = useState<string | null>(null);
+  const taskFinished = phase === "completed" || phase === "failed" || phase === "stopped";
+  const isFinished = taskFinished && (snapshot?.taskId ?? null) !== dismissedTaskId;
+  const badge = phaseBadgeProps(isActive || isFinished ? snapshot?.phase : "idle");
+
+  const closePopover = useCallback(() => {
+    if (taskFinished && snapshot?.taskId) {
+      setDismissedTaskId(snapshot.taskId);
+    }
+    mutations.hidePopover.mutate();
+  }, [taskFinished, snapshot?.taskId, mutations.hidePopover]);
 
   useEffect(() => {
     if (phase === "awaiting_confirmation" && activeTab !== "task") {
@@ -117,12 +128,12 @@ export function TrayControl() {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape" && !pendingConf) {
-        mutations.hidePopover.mutate();
+        closePopover();
       }
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mutations.hidePopover, pendingConf]);
+  }, [closePopover, pendingConf]);
 
   // Re-focus the command bar whenever the modal comes back.
   useEffect(() => {
@@ -217,7 +228,7 @@ export function TrayControl() {
       ? "thinking"
       : draftGoal.length > 0 && !isActive && !isFinished
         ? "listening"
-        : orbModeForPhase(phase);
+        : orbModeForPhase(isActive || isFinished ? phase : "idle");
 
   const headline = isActive
     ? snapshot?.lastNarration || "Working on it…"
@@ -236,6 +247,8 @@ export function TrayControl() {
       : "What should I do on your Mac?";
 
   const onTaskTab = activeTab === "task";
+  // Long answers read badly as a giant centered headline: show them in a compact result card.
+  const showResultCard = isFinished && !!snapshot?.lastSummary && snapshot.lastSummary.length > 90;
 
   return (
     <div className="jarvis-shell">
@@ -273,7 +286,7 @@ export function TrayControl() {
           >
             {theme === "dark" ? <SunIcon /> : <MoonIcon />}
           </IconButton>
-          <IconButton label="Close (Esc)" onClick={() => mutations.hidePopover.mutate()}>
+          <IconButton label="Close (Esc)" onClick={closePopover}>
             <CloseIcon />
           </IconButton>
         </div>
@@ -292,13 +305,22 @@ export function TrayControl() {
         {onTaskTab ? (
           <div id="panel-task" role="tabpanel" aria-labelledby="tab-task" className="flex flex-col">
             <section className="flex flex-col items-center pt-1 text-center">
-              <AiOrb size={210} mode={orbMode} energy={typingEnergy} />
-              <h1
-                className="-mt-2 max-w-[440px] text-balance text-xl font-semibold tracking-tight text-foreground"
-                aria-live="polite"
-              >
-                {headline}
-              </h1>
+              <AiOrb size={showResultCard ? 112 : 210} mode={orbMode} energy={typingEnergy} />
+              {showResultCard ? (
+                <div className="result-card" aria-live="polite">
+                  <p className="hud-label mb-1.5">
+                    {phase === "completed" ? "Result" : phase === "failed" ? "What happened" : "Stopped"}
+                  </p>
+                  <p className="whitespace-pre-line">{headline}</p>
+                </div>
+              ) : (
+                <h1
+                  className="-mt-2 max-w-[440px] text-balance text-xl font-semibold tracking-tight text-foreground"
+                  aria-live="polite"
+                >
+                  {headline}
+                </h1>
+              )}
               {subline ? (
                 <p className="mt-1 max-w-[440px] text-sm text-tertiary">{subline}</p>
               ) : null}
