@@ -617,6 +617,24 @@ pub fn clear_pointer_cue(app_handle: &AppHandle) {
     let _ = app_handle.emit("clear-pointer-cue", ());
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PointerThinkingPayload<'a> {
+    label: &'a str,
+}
+
+/// Shows the agent cursor parked at its last spot with a "thinking" indicator while the
+/// model works. Only call this after a screen capture has finished, so it never lands in one.
+pub fn emit_pointer_thinking(app_handle: &AppHandle, label: &str) {
+    bring_overlay_to_front(app_handle);
+    let _ = app_handle.emit("pointer-thinking", PointerThinkingPayload { label });
+}
+
+/// Ends the agent cursor session: any final message finishes its timer, then the cursor leaves.
+pub fn end_pointer_session(app_handle: &AppHandle) {
+    let _ = app_handle.emit("pointer-session-end", ());
+}
+
 pub fn show_tray_popover(app_handle: &AppHandle, align_to_cursor: bool) {
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {

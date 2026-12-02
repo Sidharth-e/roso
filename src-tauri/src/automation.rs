@@ -746,6 +746,60 @@ pub fn redact_secrets(text: &str) -> String {
     result
 }
 
+const GLIDE_FRAME_MS: u64 = 8;
+
+/// Eased quadratic-bezier path used for visible cursor travel. Kept in sync with
+/// `glidePath` in `src/components/PointerOverlay.tsx` so both cursors trace the same arc.
+#[derive(Debug, Clone, Copy)]
+pub struct GlidePath {
+    start: (f64, f64),
+    control: (f64, f64),
+    end: (f64, f64),
+    distance: f64,
+}
+
+impl GlidePath {
+    pub fn new(start: (f64, f64), end: (f64, f64)) -> Self {
+        let (dx, dy) = (end.0 - start.0, end.1 - start.1);
+        let distance = dx.hypot(dy);
+        let (mx, my) = ((start.0 + end.0) * 0.5, (start.1 + end.1) * 0.5);
+        let bend = (distance * 0.16).min(90.0);
+        let control = if distance > 0.0 {
+            (mx + (-dy / distance) * bend, my + (dx / distance) * bend)
+        } else {
+            (mx, my)
+        };
+        Self { start, control, end, distance }
+    }
+
+    /// Travel time in ms: short hops are quick, long sweeps stay under half a second.
+    pub fn duration_ms(&self) -> u64 {
+        if self.distance < 4.0 {
+            return 0;
+        }
+        (180.0 + self.distance * 0.22).clamp(220.0, 480.0) as u64
+    }
+
+    pub fn step_count(&self) -> u32 {
+        ((self.duration_ms() / GLIDE_FRAME_MS) as u32).max(1)
+    }
+
+    /// Point at linear progress `t` in [0, 1], with ease-in-out applied.
+    pub fn point_at(&self, t: f64) -> (f64, f64) {
+        let t = t.clamp(0.0, 1.0);
+        let e = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        };
+        let u = 1.0 - e;
+        (
+            u * u * self.start.0 + 2.0 * u * e * self.control.0 + e * e * self.end.0,
+            u * u * self.start.1 + 2.0 * u * e * self.control.1 + e * e * self.end.1,
+        )
+    }
+}
+
 pub fn clamp_point(x: f64, y: f64, metrics: ScreenMetrics) -> (f64, f64) {
     let min_x = metrics.origin_x + 2.0;
     let max_x = (metrics.origin_x + metrics.logical_width - 2.0).max(min_x);
@@ -1700,6 +1754,33 @@ fn execute_hid_action(
         .or_else(|| CGEventSource::new(CGEventSourceStateID::HIDSystemState))
         .ok_or(AutomationError::EventCreationFailed)?;
 
+    // Moves the real cursor along the same eased arc the overlay's agent cursor draws,
+    // so the pointer visibly travels to its target instead of teleporting.
+    let glide_to = |target: CGPoint| -> Result<(), AutomationError> {
+        let start = CGEvent::new(Some(&source))
+            .map(|ev| CGEvent::location(Some(&ev)))
+            .unwrap_or(target);
+        let path = GlidePath::new((start.x, start.y), (target.x, target.y));
+        let steps = path.step_count();
+        for i in 1..=steps {
+            check_stop(stop_flag)?;
+            let (x, y) = path.point_at(f64::from(i) / f64::from(steps));
+            let ev = CGEvent::new_mouse_event(
+                Some(&source),
+                CGEventType::MouseMoved,
+                CGPoint::new(x, y),
+                CGMouseButton::Left,
+            )
+            .ok_or(AutomationError::EventCreationFailed)?;
+            CGEvent::set_flags(Some(&ev), CGEventFlags::empty());
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&ev));
+            if i < steps {
+                thread::sleep(Duration::from_millis(GLIDE_FRAME_MS));
+            }
+        }
+        Ok(())
+    };
+
     match action {
         AgentAction::Click {
             x,
@@ -1722,6 +1803,7 @@ fn execute_hid_action(
                 ),
             };
 
+            glide_to(point)?;
             let move_ev = CGEvent::new_mouse_event(
                 Some(&source),
                 CGEventType::MouseMoved,
@@ -1771,6 +1853,7 @@ fn execute_hid_action(
             let (sx, sy) = clamp_point(*from_x, *from_y, metrics);
             let (ex, ey) = clamp_point(*to_x, *to_y, metrics);
             let start_pt = CGPoint::new(sx, sy);
+            glide_to(start_pt)?;
 
             let move_ev = CGEvent::new_mouse_event(
                 Some(&source),
@@ -2137,6 +2220,26 @@ fn execute_hid_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glide_path_starts_and_ends_on_its_endpoints_and_bends() {
+        let path = GlidePath::new((100.0, 100.0), (700.0, 400.0));
+        let (sx, sy) = path.point_at(0.0);
+        let (ex, ey) = path.point_at(1.0);
+        assert!((sx - 100.0).abs() < 1e-9 && (sy - 100.0).abs() < 1e-9);
+        assert!((ex - 700.0).abs() < 1e-9 && (ey - 400.0).abs() < 1e-9);
+        // The midpoint sits off the straight line, so the motion reads as a hand-drawn arc.
+        let (mx, my) = path.point_at(0.5);
+        assert!((mx - 400.0).hypot(my - 250.0) > 10.0);
+        assert!((220..=480).contains(&path.duration_ms()));
+    }
+
+    #[test]
+    fn glide_path_skips_travel_for_tiny_moves() {
+        let path = GlidePath::new((10.0, 10.0), (11.0, 11.0));
+        assert_eq!(path.duration_ms(), 0);
+        assert_eq!(path.step_count(), 1);
+    }
 
     #[test]
     fn typed_text_matches_whole_keywords_only() {

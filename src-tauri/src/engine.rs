@@ -30,7 +30,8 @@ use crate::ocr::{
     try_ax_press_at_position, ScreenTargetMap,
 };
 use crate::overlay::{
-    clear_pointer_cue, companion_window_is_key, emit_pointer_cue, enter_task_mode, exit_task_mode,
+    clear_pointer_cue, companion_window_is_key, emit_pointer_cue, emit_pointer_thinking,
+    end_pointer_session, enter_task_mode, exit_task_mode,
     hide_tray_popover, set_hud_ignores_mouse_events,
     show_tray_popover, sync_overlay_to_metrics,
     update_tray_status_title, PointerCuePayload,
@@ -389,6 +390,8 @@ impl TaskEngine {
             let _ = confirm.send(false);
         }
         set_hud_ignores_mouse_events(app_handle, false);
+        clear_pointer_cue(app_handle);
+        end_pointer_session(app_handle);
 
         let record_to_save = {
             let mut st = self.state.lock();
@@ -813,7 +816,10 @@ impl TaskEngine {
 
         clear_pointer_cue(&app_handle);
         let initial_cap = match tokio::task::spawn_blocking(capture_and_ground_screen).await {
-            Ok(Ok(cap)) => cap,
+            Ok(Ok(cap)) => {
+                emit_pointer_thinking(&app_handle, "Looking at your screen");
+                cap
+            }
             Ok(Err(err)) => {
                 self.finalize_task(
                     &app_handle,
@@ -1170,7 +1176,10 @@ impl TaskEngine {
                     }
                     let capture_res = tokio::task::spawn_blocking(capture_and_ground_screen).await;
                     match capture_res {
-                        Ok(Ok(cap)) => cap,
+                        Ok(Ok(cap)) => {
+                            emit_pointer_thinking(&app_handle, "Thinking");
+                            cap
+                        }
                         Ok(Err(err)) => {
                             self.finalize_task(
                                 &app_handle,
@@ -2622,7 +2631,10 @@ impl TaskEngine {
 
             let t_settled = std::time::Instant::now();
             let after_cap = match tokio::task::spawn_blocking(capture_and_ground_screen).await {
-                Ok(Ok(cap)) => cap,
+                Ok(Ok(cap)) => {
+                    emit_pointer_thinking(&app_handle, "Checking result");
+                    cap
+                }
                 Ok(Err(_)) | Err(_) => {
                     push_recent_step(
                         &mut recent_steps,
@@ -3222,6 +3234,7 @@ impl TaskEngine {
                 let _ = tx.send(true);
             }
             set_hud_ignores_mouse_events(app_handle, false);
+            end_pointer_session(app_handle);
             if !st.phase.is_active() {
                 None
             } else {
